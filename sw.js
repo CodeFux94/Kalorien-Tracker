@@ -1,5 +1,5 @@
 // Offline Cache: App Dateien zuerst aus dem Cache, Produktdaten immer online.
-const CACHE = 'kt-v1';
+const CACHE = 'kt-v2';
 const ASSETS = [
   './', 'index.html', 'styles.css', 'app.js', 'calc.js', 'food-api.js', 'manifest.webmanifest',
   'vendor/html5-qrcode.min.js', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',

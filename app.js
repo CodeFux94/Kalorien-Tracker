@@ -65,6 +65,13 @@ function dayLabel(day) {
   if (day === dateKey(y)) return 'Gestern';
   return d.toLocaleDateString('de-DE', { weekday: 'long', day: 'numeric', month: 'long' });
 }
+function mealByTime(d = new Date()) {
+  const h = d.getHours() + d.getMinutes() / 60;
+  if (h >= 4 && h < 10.5) return 'breakfast';
+  if (h >= 11 && h < 14.5) return 'lunch';
+  if (h >= 17 && h < 21.5) return 'dinner';
+  return 'snack';
+}
 function shiftDay(day, n) { const d = new Date(day + 'T12:00:00'); d.setDate(d.getDate() + n); return dateKey(d); }
 
 /* ---------- Ansichten ---------- */
@@ -118,6 +125,12 @@ function renderToday() {
         ${macro('Kohlenhydrate', s.c, T.carbs, 'var(--carbs)')}
         ${macro('Fett', s.f, T.fat, 'var(--fat)')}
       </div>
+    </div>
+    <div class="actions">
+      <button class="action" data-quick="scan">${ICON.scan}Scannen</button>
+      <button class="action" data-quick="photo">${ICON.photo}Foto</button>
+      <button class="action" data-quick="text">${ICON.text}KI Text</button>
+      <button class="action" data-quick="search">${ICON.search}Suchen</button>
     </div>
     ${MEALS.map(m => {
       const items = list.filter(e => e.meal === m.id);
@@ -235,6 +248,7 @@ function renderProfile() {
     <div class="list">
       <label class="row"><div class="grow">Anthropic API Schlüssel</div>
         <input type="password" data-act="apikey" placeholder="sk-ant-…" value="${esc(localStorage.getItem('kt.anthropicKey') || '')}" autocomplete="off"></label>
+      <a class="row" href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener" style="color:var(--blue);text-decoration:none"><div class="grow">Schlüssel bei Anthropic erstellen</div><span class="chev">↗</span></a>
     </div>
     <p class="note">Wird nur lokal auf diesem iPhone gespeichert und für Foto und Text Erkennung genutzt.</p>
 
@@ -529,16 +543,30 @@ function rememberFood(food) {
 }
 
 /* Barcode / QR Scan */
+function cameraHelp(err) {
+  const name = err && (err.name || String(err));
+  if (!window.isSecureContext) return 'Die Kamera geht nur über https.';
+  if (!navigator.mediaDevices?.getUserMedia) return 'Dieser Browser erlaubt keinen Kamerazugriff. Öffne die App in Safari.';
+  if (/NotAllowed|Permission/i.test(name)) return 'Kamerazugriff wurde abgelehnt. iPhone: Einstellungen > Apps > Safari > Kamera > "Fragen" oder "Erlauben". Dann die App neu öffnen.';
+  if (/NotFound|Overconstrained/i.test(name)) return 'Keine passende Kamera gefunden.';
+  if (/NotReadable|Abort/i.test(name)) return 'Die Kamera wird gerade von einer anderen App benutzt.';
+  return 'Kamera konnte nicht starten (' + esc(name || 'unbekannt') + ').';
+}
+
 function openScanSheet(meal) {
   const body = openSheet({
     title: 'Barcode scannen',
     body: `
       <div id="scanner"></div>
-      <p class="note" id="scan-status">Halte den Barcode oder QR Code ins Bild.</p>
+      <p class="note" id="scan-status">Kamera wird gestartet …</p>
+      <button class="btn" id="cam-start" hidden>Kamera starten</button>
+      <label class="btn secondary" style="cursor:pointer">Foto vom Barcode aufnehmen<input id="scan-file" type="file" accept="image/*" capture="environment" style="display:none"></label>
+      <div style="height:12px"></div>
       <form class="search" id="code-form">${ICON.scan}<input id="code" type="text" inputmode="numeric" placeholder="Barcode manuell eingeben" enterkeyhint="go"></form>`,
   });
   const status = body.querySelector('#scan-status');
-  let scanner = null, busy = false;
+  const startBtn = body.querySelector('#cam-start');
+  let scanner = null, busy = false, running = false, closed = false;
 
   const handle = async text => {
     if (busy) return;
@@ -546,17 +574,16 @@ function openScanSheet(meal) {
     if (!code) { status.textContent = 'QR Code enthält keinen Produktcode: ' + String(text).slice(0, 60); return; }
     busy = true; haptic();
     status.textContent = `Suche ${code} …`;
-    try { await scanner?.pause(true); } catch {}
+    try { if (running) scanner.pause(true); } catch {}
     try {
       const cached = Object.values(data.foods).find(f => f.barcode === code);
       const food = cached || await lookupBarcode(code);
       if (food) { openFoodSheet(food, meal); return; }
-      status.textContent = `Produkt ${code} nicht in Open Food Facts gefunden.`;
       openManualSheet(meal, { barcode: code });
     } catch (err) {
       status.textContent = err.message || 'Fehler bei der Suche';
       busy = false;
-      try { scanner?.resume(); } catch {}
+      try { if (running) scanner.resume(); } catch {}
     }
   };
 
@@ -564,23 +591,60 @@ function openScanSheet(meal) {
     e.preventDefault(); handle(body.querySelector('#code').value.trim());
   });
 
-  const start = () => {
-    if (!window.Html5Qrcode) { status.textContent = 'Scanner lädt …'; return setTimeout(start, 300); }
+  const getScanner = () => {
+    if (scanner) return scanner;
     const F = window.Html5QrcodeSupportedFormats;
     scanner = new window.Html5Qrcode('scanner', {
       formatsToSupport: [F.EAN_13, F.EAN_8, F.UPC_A, F.UPC_E, F.CODE_128, F.QR_CODE, F.DATA_MATRIX],
       experimentalFeatures: { useBarCodeDetectorIfSupported: true },
       verbose: false,
     });
-    scanner.start({ facingMode: 'environment' }, { fps: 12, qrbox: (w, h) => ({ width: Math.min(w * 0.85, 320), height: Math.min(h * 0.5, 180) }), aspectRatio: 1.333 },
-      text => handle(text), () => {})
-      .catch(err => {
-        status.textContent = 'Kamera nicht verfügbar. Erlaube den Kamerazugriff oder gib den Code manuell ein.';
-        console.warn(err);
-      });
+    return scanner;
   };
+
+  // Fallback: Foto aufnehmen und daraus den Code lesen (funktioniert auf jedem iPhone)
+  body.querySelector('#scan-file').addEventListener('change', async e => {
+    const f = e.target.files[0]; if (!f) return;
+    status.textContent = 'Lese Barcode aus dem Foto …';
+    try {
+      if (running) { await scanner.stop(); running = false; }
+      const text = await getScanner().scanFile(f, false);
+      handle(text);
+    } catch {
+      status.textContent = 'Kein Barcode im Foto erkannt. Nimm ihn möglichst nah und scharf auf.';
+    }
+  });
+
+  const start = async () => {
+    if (closed) return;
+    if (!window.Html5Qrcode) { return setTimeout(start, 300); }
+    startBtn.hidden = true;
+    status.textContent = 'Kamera wird gestartet …';
+    try {
+      // Erst explizit um Erlaubnis fragen, damit iOS den Dialog zeigt
+      const probe = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+      probe.getTracks().forEach(t => t.stop());
+      if (closed) return;
+      await getScanner().start(
+        { facingMode: 'environment' },
+        { fps: 10, qrbox: (w, h) => ({ width: Math.floor(Math.min(w * 0.85, 320)), height: Math.floor(Math.min(h * 0.45, 180)) }) },
+        text => handle(text), () => {});
+      running = true;
+      const v = body.querySelector('#scanner video');
+      if (v) { v.setAttribute('playsinline', ''); v.muted = true; }
+      status.textContent = 'Halte den Barcode oder QR Code ins Bild.';
+    } catch (err) {
+      console.warn(err);
+      status.innerHTML = cameraHelp(err);
+      startBtn.hidden = false;
+    }
+  };
+  startBtn.onclick = start;
   start();
-  closeHandlers.push(() => { if (scanner) scanner.stop().catch(() => {}).finally(() => { try { scanner.clear(); } catch {} }); });
+  closeHandlers.push(() => {
+    closed = true;
+    if (scanner && running) scanner.stop().catch(() => {}).finally(() => { try { scanner.clear(); } catch {} });
+  });
 }
 
 /* Manuelle Eingabe */
@@ -635,8 +699,7 @@ async function loadAi() {
 async function openAiSheet(mode, meal) {
   const mod = await loadAi();
   if (!mod) return toast('KI Erfassung ist noch nicht installiert');
-  const apiKey = localStorage.getItem('kt.anthropicKey') || '';
-  if (!apiKey) { state.tab = 'profile'; closeSheet(); render(); return toast('Bitte zuerst den API Schlüssel im Profil eintragen'); }
+  if (!localStorage.getItem('kt.anthropicKey')) return openKeySheet(() => openAiSheet(mode, meal));
 
   const body = openSheet({
     title: mode === 'photo' ? 'Foto erkennen' : 'KI Texteingabe',
@@ -662,6 +725,26 @@ async function openAiSheet(mode, meal) {
       const t = body.querySelector('#txt').value.trim(); if (t) run(mod.analyzeText(t, { mealHint: meal }));
     };
   }
+}
+
+function openKeySheet(onDone) {
+  const body = openSheet({
+    title: 'KI einrichten', right: 'Sichern',
+    onRight: () => {
+      const k = body.querySelector('#key').value.trim();
+      if (!/^sk-ant-/.test(k)) return toast('Der Schlüssel beginnt mit sk-ant-');
+      localStorage.setItem('kt.anthropicKey', k); closeSheet(); toast('Schlüssel gespeichert'); onDone && onDone();
+    },
+    body: `
+      <p class="note" style="margin-top:8px">Für Foto und Text Erkennung nutzt die App Claude von Anthropic. Dafür brauchst du einmalig einen eigenen API Schlüssel. Kosten grob 2 bis 5 Cent pro Foto.</p>
+      <div class="list">
+        <a class="row" href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener" style="color:var(--blue);text-decoration:none"><div class="grow">1. Schlüssel bei Anthropic erstellen</div><span class="chev">↗</span></a>
+        <div class="row"><div class="grow">2. Guthaben aufladen (z. B. 5 $) unter Billing</div></div>
+        <div class="row"><div class="grow">3. Schlüssel kopieren und hier einfügen</div></div>
+      </div>
+      <div class="list"><label class="row"><div class="grow">API Schlüssel</div><input id="key" type="password" placeholder="sk-ant-…" autocomplete="off" style="max-width:60%"></label></div>
+      <p class="note">Der Schlüssel bleibt nur auf diesem iPhone gespeichert und geht direkt an Anthropic.</p>`,
+  });
 }
 
 function showAiResult(out, res, meal) {
@@ -721,8 +804,14 @@ document.getElementById('tabbar').addEventListener('click', e => {
 });
 
 $('#view').addEventListener('click', e => {
-  const t = e.target.closest('[data-act],[data-add],[data-entry],[data-water],[data-theme]');
+  const t = e.target.closest('[data-act],[data-add],[data-entry],[data-water],[data-theme],[data-quick]');
   if (!t) return;
+  if (t.dataset.quick) {
+    const meal = mealByTime(), q = t.dataset.quick;
+    if (q === 'scan') return openScanSheet(meal);
+    if (q === 'search') { openAddSheet(meal); return setTimeout(() => $('#q')?.focus(), 350); }
+    return openAiSheet(q, meal);
+  }
   if (t.dataset.add) return openAddSheet(t.dataset.add);
   if (t.dataset.entry) {
     const en = data.entries.find(x => x.id === t.dataset.entry);
